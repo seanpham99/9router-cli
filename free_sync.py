@@ -283,6 +283,9 @@ def fetch_9router_candidates(
         caps = entry.get("capabilities")
         if isinstance(caps, dict) and caps.get("tools") is False:
             continue
+        # Blanket-free providers: free-tier APIs, plus deepseek-web, which
+        # rides the owner's own web session over plain HTTP (no API billing;
+        # the separate paid `deepseek` API provider stays excluded).
         is_tier_b = owned_by in quota_aliases
         is_candidate = (
             is_tier_b
@@ -290,7 +293,7 @@ def fetch_9router_candidates(
             or "-free" in low
             or "/free" in low
             or mid in GROQ_FREE_IDS
-            or owned_by in ("gemini", "nvidia", "mmf")
+            or owned_by in ("gemini", "nvidia", "mmf", "deepseek-web")
             or (owned_by == "ollama" and ":cloud" in low)
         )
         if is_candidate:

@@ -111,6 +111,20 @@ class CandidatesTest(unittest.TestCase):
             got = free_sync.fetch_9router_candidates("key")
         self.assertEqual([mid for _, mid, _ in got], ["oc/mimo-v2.5-free"])
 
+    def test_deepseek_web_blanket_included_but_paid_deepseek_not(self):
+        entries = [
+            {"id": "deepseek-web/deepseek-v4-pro", "owned_by": "deepseek-web", "capabilities": {"tools": True}},
+            {"id": "deepseek/deepseek-chat", "owned_by": "deepseek", "capabilities": {"tools": True}},
+        ]
+        with mock.patch.object(
+            free_sync.urllib.request, "urlopen", return_value=_models_payload(entries)
+        ):
+            got = free_sync.fetch_9router_candidates("key")
+        self.assertEqual(
+            [(mid, tier_b) for _, mid, tier_b in got],
+            [("deepseek-web/deepseek-v4-pro", False)],
+        )
+
 
 class ProbeTierBTest(unittest.TestCase):
     def test_incumbent_retained_without_probe_and_early_stop(self):
