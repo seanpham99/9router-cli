@@ -14,8 +14,9 @@ daily sync cannot burn a monthly quota just by probing. Set
 
 deepseek-web is deliberately NOT harvested: automated gateway traffic gets
 its web session revoked server-side (observed 3x, including the
-host-profile token). `deepseek_token_refresh.mjs` + cron keep its DB token
-fresh for manual calls only.
+host-profile token; see research/deepseek-web-token-revocation.md).
+`deepseek_token_refresh.mjs` + cron keep its DB token fresh for manual
+calls only.
 """
 
 from __future__ import annotations

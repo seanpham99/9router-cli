@@ -114,6 +114,7 @@ class CandidatesTest(unittest.TestCase):
     def test_deepseek_web_never_harvested(self):
         entries = [
             {"id": "deepseek-web/deepseek-v4-pro", "owned_by": "deepseek-web", "capabilities": {"tools": True}},
+            {"id": "deepseek-web/deepseek-v4-pro-think", "owned_by": "deepseek-web", "capabilities": {"tools": True}},
             {"id": "deepseek-web/deepseek-v4-flash-think-search", "owned_by": "deepseek-web", "capabilities": {"tools": True}},
             {"id": "deepseek/deepseek-chat", "owned_by": "deepseek", "capabilities": {"tools": True}},
         ]
@@ -122,7 +123,8 @@ class CandidatesTest(unittest.TestCase):
         ):
             got = free_sync.fetch_9router_candidates("key")
         # Automated traffic revokes deepseek-web sessions (observed 3x);
-        # sync must never candidate or probe it. Paid deepseek also excluded.
+        # sync must never candidate or probe any deepseek-web model.
+        # Paid deepseek also excluded.
         self.assertEqual(got, [])
 
 
