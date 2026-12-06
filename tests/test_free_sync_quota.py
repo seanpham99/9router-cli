@@ -111,23 +111,23 @@ class CandidatesTest(unittest.TestCase):
             got = free_sync.fetch_9router_candidates("key")
         self.assertEqual([mid for _, mid, _ in got], ["oc/mimo-v2.5-free"])
 
-    def test_deepseek_web_blanket_included_but_paid_deepseek_not(self):
+    def test_deepseek_web_never_harvested(self):
         entries = [
             {"id": "deepseek-web/deepseek-v4-pro", "owned_by": "deepseek-web", "capabilities": {"tools": True}},
+            {"id": "deepseek-web/deepseek-v4-flash-think-search", "owned_by": "deepseek-web", "capabilities": {"tools": True}},
             {"id": "deepseek/deepseek-chat", "owned_by": "deepseek", "capabilities": {"tools": True}},
         ]
         with mock.patch.object(
             free_sync.urllib.request, "urlopen", return_value=_models_payload(entries)
         ):
             got = free_sync.fetch_9router_candidates("key")
-        self.assertEqual(
-            [(mid, tier_b) for _, mid, tier_b in got],
-            [("deepseek-web/deepseek-v4-pro", False)],
-        )
+        # Automated traffic revokes deepseek-web sessions (observed 3x);
+        # sync must never candidate or probe it. Paid deepseek also excluded.
+        self.assertEqual(got, [])
 
 
 class ProbeTierBTest(unittest.TestCase):
-    def test_incumbent_retained_without_probe_and_early_stop(self):
+    def test_incumbent_sentinel_probed_and_early_stop(self):
         probed = []
 
         def fake_probe(mid, key, timeout=free_sync.PROBE_TIMEOUT_S):
@@ -144,11 +144,77 @@ class ProbeTierBTest(unittest.TestCase):
             passing, dropped, probes = free_sync.probe_by_provider(
                 candidates, "key", frozenset({"cbai/incumbent"})
             )
-        # Incumbent kept without a probe; probing stops after 2 passes.
-        self.assertNotIn("cbai/incumbent", probed)
+        # First incumbent is the sentinel (probed); probing stops at 2 passes.
+        self.assertEqual(probed, ["cbai/incumbent", "cbai/new-1"])
         self.assertEqual(sorted(passing), ["cbai/incumbent", "cbai/new-1"])
-        self.assertEqual(probes, 1)
+        self.assertEqual(probes, 2)
         self.assertEqual(dropped, [])
+
+    def test_all_incumbents_fail_marks_owner_dead(self):
+        probed = []
+
+        def fake_probe(mid, key, timeout=free_sync.PROBE_TIMEOUT_S):
+            probed.append(mid)
+            if "inc-" in mid:
+                return False, 0.1, "http_503"
+            return True, 0.1, "ok"
+
+        candidates = [
+            ("deepseek-web", "deepseek-web/new-1", True),
+            ("deepseek-web", "deepseek-web/inc-a", True),
+            ("deepseek-web", "deepseek-web/inc-b", True),
+            ("deepseek-web", "deepseek-web/new-2", True),
+        ]
+        with mock.patch.object(free_sync, "probe_gateway", side_effect=fake_probe):
+            passing, dropped, probes = free_sync.probe_by_provider(
+                candidates,
+                "key",
+                frozenset({"deepseek-web/inc-a", "deepseek-web/inc-b"}),
+            )
+        # Incumbents health-checked first; all failed -> newcomers never probed.
+        self.assertEqual(probed, ["deepseek-web/inc-a", "deepseek-web/inc-b"])
+        self.assertEqual(passing, {})
+        self.assertEqual(
+            dropped,
+            [
+                ("deepseek-web/inc-a", "http_503"),
+                ("deepseek-web/inc-b", "http_503"),
+            ],
+        )
+        self.assertEqual(probes, 2)
+
+    def test_first_incumbent_fail_second_pass_keeps_owner_alive(self):
+        probed = []
+
+        def fake_probe(mid, key, timeout=free_sync.PROBE_TIMEOUT_S):
+            probed.append(mid)
+            if mid.endswith("inc-a"):
+                return False, 0.1, "http_503"
+            return True, 0.1, "ok"
+
+        candidates = [
+            ("deepseek-web", "deepseek-web/new-1", True),
+            ("deepseek-web", "deepseek-web/inc-a", True),
+            ("deepseek-web", "deepseek-web/inc-b", True),
+            ("deepseek-web", "deepseek-web/new-2", True),
+        ]
+        with mock.patch.object(free_sync, "probe_gateway", side_effect=fake_probe):
+            passing, dropped, probes = free_sync.probe_by_provider(
+                candidates,
+                "key",
+                frozenset({"deepseek-web/inc-a", "deepseek-web/inc-b"}),
+            )
+        # inc-a fails individually, inc-b passes (owner alive), then one
+        # newcomer probe reaches the cap of 2 passes; new-2 never probed.
+        self.assertEqual(
+            probed,
+            ["deepseek-web/inc-a", "deepseek-web/inc-b", "deepseek-web/new-1"],
+        )
+        self.assertEqual(
+            sorted(passing), ["deepseek-web/inc-b", "deepseek-web/new-1"]
+        )
+        self.assertEqual(dropped, [("deepseek-web/inc-a", "http_503")])
+        self.assertEqual(probes, 3)
 
     def test_tier_b_new_model_failure_is_dropped(self):
         def fake_probe(mid, key, timeout=free_sync.PROBE_TIMEOUT_S):
@@ -165,12 +231,13 @@ class ProbeTierBTest(unittest.TestCase):
         def fake_probe(mid, key, timeout=free_sync.PROBE_TIMEOUT_S):
             return False, 0.1, "http_429"
 
-        candidates = [("cx", f"cx/m{i}", True) for i in range(8)]
-        with mock.patch.object(free_sync, "probe_gateway", side_effect=fake_probe):
+        candidates = [("cx", f"cx/m{i}", True) for i in range(30)]
+        with mock.patch.object(free_sync, "probe_gateway", side_effect=fake_probe), \
+            mock.patch.object(free_sync, "PROVIDER_PROBE_DELAY_S", 0):
             passing, dropped, probes = free_sync.probe_by_provider(candidates, "key")
         self.assertEqual(passing, {})
-        self.assertEqual(probes, 6)
-        self.assertEqual(len(dropped), 6)
+        self.assertEqual(probes, 25)
+        self.assertEqual(len(dropped), 25)
 
 
 if __name__ == "__main__":

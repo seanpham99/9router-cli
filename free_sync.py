@@ -7,10 +7,15 @@ streaming, tools, and `reasoning_effort` before entering `free-burst`.
 
 Tier B exception: chat models of a provider whose 9Router quota tracker
 (`/api/usage/<connectionId>`) reports a finite, non-hidden quota with
-remaining > 0 are candidates regardless of model name. Tier B models already
-in the combo are retained on tracker evidence without re-probing, so a daily
-sync cannot burn a monthly quota just by probing. Set
+remaining > 0 are candidates regardless of model name. Tier B incumbents are
+retained after a health-check (probe incumbents until one passes), so a
+daily sync cannot burn a monthly quota just by probing. Set
 `NINEROUTER_FREE_SYNC_DRY_RUN=1` to preview the update without writing the DB.
+
+deepseek-web is deliberately NOT harvested: automated gateway traffic gets
+its web session revoked server-side (observed 3x, including the
+host-profile token). `deepseek_token_refresh.mjs` + cron keep its DB token
+fresh for manual calls only.
 """
 
 from __future__ import annotations
@@ -48,6 +53,10 @@ QUOTA_PROVIDER_ALIASES = {
     "commandcode": "cmc",
     "deepseek": "ds",
     "github": "gh",
+    # "zed" intentionally unmapped: its chat models are billed per token
+    # (usage payload says so), and its only tracker quota is unlimited
+    # edit predictions, which never qualifies anyway.
+    "kiro": "kr",
     "kilocode": "kc",
     "opencode-go": "ocg",
     "opencode-zen": "ocz",
@@ -257,8 +266,8 @@ def fetch_9router_candidates(
 ) -> list[tuple[str, str, bool]]:
     """Harvest free/chat-capable candidates from 9Router's `/v1/models`.
 
-    Returns `(owned_by, model_id, is_tier_b)` tuples. Tier B models belong
-    to a quota-tracked provider with usable finite quota (see
+    Returns `(owned_by, model_id, probe_on_entry)` tuples. Tier B models
+    belong to a quota-tracked provider with usable finite quota (see
     `fetch_quota_usable_aliases`) and qualify regardless of name.
     """
     req = urllib.request.Request(
@@ -283,22 +292,22 @@ def fetch_9router_candidates(
         caps = entry.get("capabilities")
         if isinstance(caps, dict) and caps.get("tools") is False:
             continue
-        # Blanket-free providers: free-tier APIs, plus deepseek-web, which
-        # rides the owner's own web session over plain HTTP (no API billing;
-        # the separate paid `deepseek` API provider stays excluded).
-        is_tier_b = owned_by in quota_aliases
+        # Blanket-free providers: free-tier APIs. deepseek-web is excluded on
+        # purpose (see module docstring): automated traffic revokes its web
+        # session server-side, so it is never harvested or probed here.
+        is_probe_on_entry = owned_by in quota_aliases
         is_candidate = (
-            is_tier_b
+            is_probe_on_entry
             or ":free" in low
             or "-free" in low
             or "/free" in low
             or mid in GROQ_FREE_IDS
-            or owned_by in ("gemini", "nvidia", "mmf", "deepseek-web")
+            or owned_by in ("gemini", "nvidia", "mmf")
             or (owned_by == "ollama" and ":cloud" in low)
         )
         if is_candidate:
             seen.add(mid)
-            candidates.append((owned_by, mid, is_tier_b))
+            candidates.append((owned_by, mid, is_probe_on_entry))
     return candidates
 
 
@@ -385,15 +394,19 @@ def probe_by_provider(
 ) -> tuple[dict[str, float], list[tuple[str, str]], int]:
     """Probe providers concurrently while pacing requests within each provider.
 
-    Tier B models already in the combo (`incumbent_ids`) are kept on quota
-    tracker evidence without a probe, and probing stops for a provider once
-    `MAX_PER_PROVIDER` Tier B models pass or 6 Tier B probes were made — a
-    daily re-probe of every Tier B model would burn the very quota being
-    harvested. Unprobed Tier B models are neither passed nor dropped.
+    Probe-on-entry models (quota-tracked Tier B providers)
+    are probed gently. Incumbents are health-checked first: probe incumbent
+    models in list order until one passes (the rest are retained unprobed);
+    if every incumbent fails, the provider's session is dead for this run —
+    no further probes for that owner, retained-failure incumbents are
+    dropped individually. New models are probed until `MAX_PER_PROVIDER`
+    models pass in total or 25 probes were made. Probing every model daily
+    would burn the quota being harvested, and a 14-model burst is what
+    kills fragile web sessions.
     """
     grouped: dict[str, list[tuple[str, bool]]] = {}
-    for owner, mid, is_tier_b in candidates:
-        grouped.setdefault(owner, []).append((mid, is_tier_b))
+    for owner, mid, probe_on_entry in candidates:
+        grouped.setdefault(owner, []).append((mid, probe_on_entry))
 
     passing: dict[str, float] = {}
     dropped: list[tuple[str, str]] = []
@@ -405,26 +418,46 @@ def probe_by_provider(
         ok_map: dict[str, float] = {}
         fail_list: list[tuple[str, str]] = []
         group_probes = 0
-        tierb_probes = 0
+        entry_probes = 0
         passes = 0
-        for mid, is_tier_b in models:
-            if is_tier_b and (passes >= MAX_PER_PROVIDER or tierb_probes >= 6):
-                continue
-            if is_tier_b and mid in incumbent_ids:
-                ok_map[mid] = 0.0
-                passes += 1
-                continue
+
+        def _probe(mid: str, probe_on_entry: bool) -> bool:
+            nonlocal group_probes, entry_probes
             if group_probes > 0:
                 time.sleep(PROVIDER_PROBE_DELAY_S)
             group_probes += 1
-            if is_tier_b:
-                tierb_probes += 1
+            if probe_on_entry:
+                entry_probes += 1
             ok, dt, reason = probe_gateway(mid, key)
             if ok:
                 ok_map[mid] = dt
-                passes += 1
             else:
                 fail_list.append((mid, reason))
+            return ok
+
+        # Probe-on-entry incumbents first: health-check until one passes.
+        incumbents = [m for m, poe in models if poe and m in incumbent_ids]
+        others = [(m, poe) for m, poe in models if not (poe and m in incumbent_ids)]
+        owner_dead = False
+        if incumbents:
+            alive = False
+            for mid in incumbents:
+                if alive:
+                    ok_map[mid] = 0.0
+                    passes += 1
+                    continue
+                if _probe(mid, True):
+                    passes += 1
+                    alive = True
+            owner_dead = not alive
+
+        for mid, probe_on_entry in others:
+            if probe_on_entry and owner_dead:
+                continue
+            if probe_on_entry and (passes >= MAX_PER_PROVIDER or entry_probes >= 25):
+                continue
+            if _probe(mid, probe_on_entry):
+                passes += 1
         return ok_map, fail_list, group_probes
 
     if not grouped:
